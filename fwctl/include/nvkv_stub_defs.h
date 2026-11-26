@@ -38,6 +38,11 @@ typedef NvU64    NvLength;
 typedef NvU64    RmPhysAddr;
 typedef NvU32    NV_STATUS;
 
+/* ABI annotations and bitfield helpers used by the shared GMC headers. */
+#ifndef NV_ABI_STABLE
+#define NV_ABI_STABLE
+#endif
+
 #ifndef NV_U64_MAX
 #define NV_U64_MAX 0xFFFFFFFFFFFFFFFFULL
 #endif
@@ -68,6 +73,10 @@ typedef NvU32    NV_STATUS;
 
 #ifndef REF_NUM64
 #define REF_NUM64(drf, n) ((((NvU64)(n) & DRF_MASK64(drf)) << DRF_SHIFT64(drf)))
+#endif
+
+#ifndef REF_NUM
+#define REF_NUM(drf, n) ((NvU32)REF_NUM64(drf, n))
 #endif
 
 #ifndef NV_ALIGN_UP64

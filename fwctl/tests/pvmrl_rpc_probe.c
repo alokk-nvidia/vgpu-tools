@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Raw FWCTL RPC probe for malformed-input testing. No SET/GET CLI validation. */
+/* Raw PVMRL FWCTL probe for malformed-input testing, bypassing CLI validation. */
 #include <errno.h>
 #include <getopt.h>
 #include <stdint.h>
@@ -44,9 +44,7 @@ int main(int argc, char **argv)
         if (!bdf || !input_path || optind != argc || out_len > 1048576 ||
             parse_dbdf(bdf, &dbdf) || dbdf == 0)
                 return 2;
-        /* Only endpoint selection is validated. The raw request may target
-         * zero, another PF, a VF, or any malformed DBDF under test.
-         */
+        /* Validate only the local PF endpoint, not the raw command/NVKV bytes. */
         if (check_nvidia_vendor_dbdf(dbdf) || check_is_pf_dbdf(dbdf))
                 return 2;
         fd = open_nova_core_fwctl_for_dbdf(dbdf);

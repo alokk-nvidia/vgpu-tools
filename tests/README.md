@@ -18,6 +18,11 @@ return-zero regression must not pass.
 > Either copy that binary into the `tests` directory, or point the tests
 > at it directly with `VGPU_MGMT=../fwctl/vgpu-mgmt`.
 
+The PVMRL unit tests and raw-input validation tools live separately in
+[`../fwctl/tests/`](../fwctl/tests/PVMRL_INPUT_TESTS.md). That guide describes
+offline tests and optional live validation for the four PVMRL commands;
+the lifecycle scripts below do not test scheduler commands.
+
 Reference run on a Blackwell Pro 6000 (PF `0x2bb5`, 10 vGPU types
 in the metadata blob):
 
@@ -92,10 +97,10 @@ deassigns before exercising the assign path.
 ## Running
 
 All paths default to the **current working directory**, so run from
-`fwctl/tests/`:
+the repository's `tests/` directory:
 
 ```sh
-cd fwctl/tests
+cd tests
 sudo ./test_vgpu_mgmt.sh       -p 0000:9b:00.0 -f vgpu-xxx.bin
 sudo ./test_query_vgpu_mode.sh -b 0000:9b:00.0
 sudo ./test_set_vgpu_mode.sh   -b 0000:9b:00.0
@@ -107,8 +112,9 @@ script streams the tool's stdout/stderr live as steps run.
 
 ## `test_vgpu_mgmt.sh`
 
-The full lifecycle test. Single entry point that brings the GPU up,
-exercises every subcommand, and tears state back down.
+The full vGPU-type lifecycle test. Single entry point that brings the GPU up,
+exercises the lifecycle commands, and tears state back down. It does not
+exercise the PVMRL scheduler commands.
 
 ### Flags
 
@@ -297,6 +303,6 @@ meaningful to set.
 | `<bdf>: is a VF, but belongs to PF X (not Y)` | `-b` points at a VF of a different GPU than `-p`; either match them up or omit `-b` |
 | `error: VF is already assigned to vGPU type N (0xN); deassign it first` | `vgpu-mgmt assign` refuses to clobber a live binding. Run `vgpu-mgmt deassign -b <vf>` then retry, or let `test_vgpu_mgmt.sh` pre-clean for you. |
 | `error: VF is not currently assigned to any vGPU type; nothing to deassign` | `vgpu-mgmt deassign` refuses a no-op. Pass a VF that's actually bound to a type, or skip the deassign — there's nothing to release. |
-| `vgpu-mgmt binary not found or not executable at: ./vgpu-mgmt` | not running from `fwctl/tests/`, or binary not built; build with `make -C ..` |
+| `vgpu-mgmt binary not found or not executable at: ./vgpu-mgmt` | run from `tests/`; build with `make -C ../fwctl` and copy the binary here, or set `VGPU_MGMT=../fwctl/vgpu-mgmt` |
 | `vGPU metadata binary not readable at: <path>` | the path passed via `-f` doesn't exist or isn't readable — verify it points at a vGPU metadata blob |
 | `missing required -f <metadata-bin>` | `-f <path>` is now required; pass the metadata blob explicitly |

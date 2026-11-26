@@ -14,16 +14,12 @@
 
 #include "fwctl.h"
 #include "fwctl_common.h"
-#include "fwctl_params.h"
+#include "fwctl_pvmrl.h"
 #include "nvkv.h"
 
 #define TEST_FD 12345
-#define LOG "get-params -b 0000:9b:00.0 -P sched-log"
+#define LOG "pvmrl-get-sched-log -b 0000:9b:00.0"
 #define STAMP UINT64_C(1789715597391072456)
-
-static const struct fwctl_params_target pgpu_target = {
-        .dbdf = 0x9b00,
-};
 
 enum fault {
         NONE, RPC_FAIL, SHORT_HEADER, LONG_REPLY, UNALIGNED, EMPTY,
@@ -36,9 +32,12 @@ enum fault {
 static struct {
         enum fault fault;
         unsigned int entries, active, policy, reverse;
+        unsigned int override_log_policy, log_policy;
         unsigned int state_calls, log_calls, closes, opens, allocs, alloc_fail;
         unsigned int sleeps, interval, stop_after_sleeps, sleep_eintr, sleep_error;
         unsigned int state_fail, log_fail_after, best_effort_after;
+        unsigned int request_count, rpc_error;
+        char requests[256];
         int vendor_fail, pf_fail, open_fail, stop_signal;
 } mock;
 static unsigned int tests;
@@ -98,7 +97,9 @@ int __wrap_nanosleep(const struct timespec *delay, struct timespec *remaining)
 
 static void metadata(NVKVContext *ctx)
 {
-        NvU32 values[] = { 1, mock.entries, 4, 2,
+        NvU32 values[] = { NVGMC_ENGINE_ID_DEF(GR, 0), mock.entries,
+                          mock.override_log_policy ? mock.log_policy : mock.policy,
+                          GMCAPI_PVMRL_ARR_MODE_ENABLED,
                           mock.active ? 33 : 0, mock.active ? 2083333 : 0 };
         unsigned int i;
 
@@ -120,7 +121,7 @@ static void metadata(NVKVContext *ctx)
 /* Encode the same packed sequences and counter array emitted by GSP-RM. */
 static void entries(NVKVContext *ctx)
 {
-        NvU64 counters[NVGMC_PARAMS_SCHED_LOG_COUNTER_COUNT];
+        NvU64 counters[NVGMC_PVMRL_SCHED_LOG_COUNTER_COUNT];
         unsigned int n, j;
 
         for (n = 0; n < mock.entries; n++) {
@@ -129,7 +130,7 @@ static void entries(NVKVContext *ctx)
                 NvU64 total = i ? UINT64_C(9000000000) + i : (NvU64)(int64_t)-42;
 
                 if (mock.fault == HIGH_INDEX && i == 0)
-                        idx = NVGMC_PARAMS_SCHED_LOG_MAX_ENTRIES;
+                        idx = NVGMC_PVMRL_SCHED_LOG_MAX_ENTRIES;
                 if (mock.fault == MISSING_ENTRY && i == 0)
                         nvkvSetSeq64_3U(ctx, idx, 0x10, STAMP + i, total, 4200000000U + i);
                 else if (mock.fault == BAD_U64 && i == 0)
@@ -142,7 +143,7 @@ static void entries(NVKVContext *ctx)
                 else
                         nvkvSetSeq32_4U(ctx, idx, 0x14, 1000 + i, i ? 33 : 0,
                                         2083333, i ? 0x04000000 : 0x0c000000, 4);
-                for (j = 0; j < NVGMC_PARAMS_SCHED_LOG_COUNTER_COUNT; j++)
+                for (j = 0; j < NVGMC_PVMRL_SCHED_LOG_COUNTER_COUNT; j++)
                         counters[j] = UINT64_C(0x100000000) + i * 10 + j;
                 if (mock.fault == BAD_COUNTER_TYPE && i == 0) {
                         NvU32 bad[8] = {0};
@@ -160,7 +161,6 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
 {
         struct fwctl_rpc *rpc;
         struct fwctl_rpc_nova_core *in, *out;
-        const struct GmcapiParamsInParams *params;
         NvU64 *kv, words;
         NVKVContext ctx;
         va_list ap;
@@ -169,19 +169,21 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
         va_start(ap, request);
         rpc = va_arg(ap, struct fwctl_rpc *);
         va_end(ap);
-        assert(rpc->scope == FWCTL_RPC_CONFIGURATION && rpc->in_len == 32);
+        assert(rpc->scope == FWCTL_RPC_CONFIGURATION && rpc->in_len == 16);
         assert(rpc->in % 16 == 0 && rpc->out % 16 == 0);
         in = (void *)(uintptr_t)rpc->in;
         out = (void *)(uintptr_t)rpc->out;
-        params = (const void *)(in + 1);
-        assert(in->command_id == 0x00050002 && in->reserved == 0);
-        assert(params->dbdf == 0x9b00);
-        assert(*(const NvU64 *)params->nvkvPayload == NVKV_KEY_IMM32(0, 1, 1));
+        assert((in->command_id == 0x00050002 || in->command_id == 0x00050004) && in->reserved == 0);
+        assert(mock.request_count < sizeof(mock.requests));
+        mock.requests[mock.request_count++] = in->command_id ==
+                FWCTL_CMD_NOVA_CORE_GMCAPI_PVMRL_GET_SCHED_LOG ? 'L' : 'S';
+        assert(*(const NvU64 *)(in + 1) == NVKV_KEY_IMM32(0, 1, 1));
         out->command_id = in->command_id;
         out->reserved = 0;
         kv = (void *)(out + 1);
-        if (params->paramId == GMCAPI_PGPU_PARAMS_PARAM_ID_SCHED_STATE) {
-                NvU32 policy = mock.best_effort_after && mock.state_calls >= mock.best_effort_after ? 2 : mock.policy;
+        if (in->command_id == FWCTL_CMD_NOVA_CORE_GMCAPI_PVMRL_GET_SCHED_STATE) {
+                NvU32 policy = mock.best_effort_after && mock.log_calls > mock.best_effort_after ?
+                        GMCAPI_PVMRL_SCHED_POLICY_BEST_EFFORT : mock.policy;
                 mock.state_calls++;
                 assert(rpc->out_len == 48);
                 if (mock.state_fail) {
@@ -197,13 +199,15 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
                 assert(NVKV_END(&ctx) == 5);
                 return 0;
         }
-        assert(params->paramId == GMCAPI_PGPU_PARAMS_PARAM_ID_SCHED_LOG);
+        assert(in->command_id == FWCTL_CMD_NOVA_CORE_GMCAPI_PVMRL_GET_SCHED_LOG);
         mock.log_calls++;
         /* Capacity must always hold 100 entries, including an empty read. */
-        assert(NVGMC_PARAMS_SCHED_LOG_MAX_RESPONSE_SIZE == 13648);
+        assert(NVGMC_PVMRL_SCHED_LOG_MAX_RESPONSE_SIZE == 13648);
         assert(rpc->out_len == sizeof(*out) + 13648);
-        if (mock.fault == RPC_FAIL || mock.log_calls == mock.log_fail_after) {
-                errno = EIO;
+        if (mock.fault == RPC_FAIL || mock.log_calls == mock.log_fail_after ||
+            mock.policy == GMCAPI_PVMRL_SCHED_POLICY_BEST_EFFORT ||
+            (mock.best_effort_after && mock.log_calls > mock.best_effort_after)) {
+                errno = mock.rpc_error ? (int)mock.rpc_error : EIO;
                 return -1;
         }
         ctx = NVKV_BEGIN(kv, 0, 13648 / sizeof(NvU64));
@@ -234,7 +238,7 @@ static void reset(void)
         memset(&mock, 0, sizeof(mock));
         mock.entries = 2;
         mock.active = 1;
-        mock.policy = 4;
+        mock.policy = GMCAPI_PVMRL_SCHED_POLICY_FIXED_SHARE;
         mock.interval = 1;
         mock.stop_after_sleeps = 1;
         mock.stop_signal = SIGINT;
@@ -248,6 +252,7 @@ static char *run(const char *args, int expected, unsigned int states, unsigned i
         struct sigaction before_int, after_int, before_term, after_term;
         int argc = 0, ret, saved_stdout;
         long size;
+        unsigned int r;
 
         assert(text && capture);
         for (p = strtok_r(text, " ", &save); p; p = strtok_r(NULL, " ", &save))
@@ -259,7 +264,7 @@ static char *run(const char *args, int expected, unsigned int states, unsigned i
         fflush(stdout);
         saved_stdout = dup(STDOUT_FILENO);
         assert(saved_stdout >= 0 && dup2(fileno(capture), STDOUT_FILENO) >= 0);
-        ret = cmd_get_params("vgpu-mgmt get-params", argc, argv);
+        ret = cmd_pvmrl_get_sched_log("vgpu-mgmt pvmrl-get-sched-log", argc, argv);
         fflush(stdout);
         assert(dup2(saved_stdout, STDOUT_FILENO) >= 0);
         __real_close(saved_stdout);
@@ -268,6 +273,9 @@ static char *run(const char *args, int expected, unsigned int states, unsigned i
         assert(before_int.sa_handler == after_int.sa_handler);
         assert(before_term.sa_handler == after_term.sa_handler);
         assert(ret == expected && mock.state_calls == states && mock.log_calls == logs);
+        assert(mock.request_count == states + logs);
+        for (r = 0; r < mock.request_count; r++)
+                assert(mock.requests[r] == (r % 2 ? 'S' : 'L'));
         assert(mock.closes == mock.opens - !!mock.open_fail);
         assert(fseek(capture, 0, SEEK_END) == 0);
         size = ftell(capture);
@@ -293,9 +301,9 @@ int main(void)
         static const char *invalid[] = {
                 LOG " --loop 0", LOG " -l 11", LOG " -l -1", LOG " -l abc",
                 LOG " -l 4294967296", LOG " --once --once", LOG " -l 1 --loop 2",
-                "get-params -b 9b:00.0 -P sched-state --once",
-                "get-params -b 9b:00.0 -P sched-caps -l 1", LOG " --engine-id 1",
-                "get-params -b 0000:00:00.0 -P sched-log --once",
+                "pvmrl-get-sched-log -b 9b:00.0 -P sched-state --once",
+                "pvmrl-get-sched-log -b 9b:00.0 -P sched-caps -l 1", LOG " --engine-id 1",
+                "pvmrl-get-sched-log -b 0000:00:00.0 --once",
                 LOG " --target pgpu --once", LOG " -t pgpu --once",
                 LOG " --target vgpu --once", LOG " --target invalid --once",
                 LOG " -t pgpu --target vgpu --once",
@@ -303,13 +311,14 @@ int main(void)
         struct fwctl_sched_log *log = calloc(1, sizeof(*log));
         char *output;
         unsigned int i, j;
+        int rpc_errno;
 
         assert(log);
         for (i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
                 reset(); mock.entries = counts[i];
-                assert(fwctl_query_sched_log(TEST_FD, &pgpu_target, log) == 0);
+                assert(fwctl_query_sched_log(TEST_FD, log) == 0);
                 assert(mock.log_calls == 1 && log->count == counts[i]);
-                assert(log->engine_id == 1 && log->policy == 4 && log->avg_factor == 33);
+                assert(log->engine_id == 1 && log->policy == GMCAPI_PVMRL_SCHED_POLICY_FIXED_SHARE && log->avg_factor == 33);
                 for (j = 0; j < log->count; j++) {
                         assert(log->entries[j].timestamp_ns == STAMP + j);
                         assert(log->entries[j].time_run_total_ns == (j ? INT64_C(9000000000) + j : -42));
@@ -319,18 +328,39 @@ int main(void)
                 tests++;
         }
         reset(); mock.reverse = 1;
-        assert(fwctl_query_sched_log(TEST_FD, &pgpu_target, log) == 0 && log->entries[1].swrl_id == 33);
+        assert(fwctl_query_sched_log(TEST_FD, log) == 0 && log->entries[1].swrl_id == 33);
         tests++;
+        /* Raw LOG replies may report either output-only policy value. */
+        for (i = 0; i < 2; i++) {
+                reset(); mock.policy = i ? GMCAPI_PVMRL_SCHED_POLICY_OTHER :
+                                          GMCAPI_PVMRL_SCHED_POLICY_UNKNOWN;
+                assert(fwctl_query_sched_log(TEST_FD, log) == 0);
+                assert(log->policy == mock.policy);
+                tests++;
+        }
         for (i = RPC_FAIL; i <= TRUNCATED; i++) {
                 reset(); mock.fault = i;
-                assert(fwctl_query_sched_log(TEST_FD, &pgpu_target, log) != 0);
+                assert(fwctl_query_sched_log(TEST_FD, log) != 0);
                 tests++;
         }
         for (i = 1; i <= 2; i++) {
                 reset(); mock.alloc_fail = i;
-                assert(fwctl_query_sched_log(TEST_FD, &pgpu_target, log) != 0 && mock.log_calls == 0);
+                assert(fwctl_query_sched_log(TEST_FD, log) != 0 && mock.log_calls == 0);
                 tests++;
         }
+        /* Only ioctl errors are deferred for the CLI's STATE fallback. */
+        reset(); rpc_errno = 99;
+        assert(fwctl_query_sched_log_quiet(TEST_FD, log, &rpc_errno) == 0 && rpc_errno == 0);
+        tests++;
+        reset(); mock.fault = RPC_FAIL; rpc_errno = 99;
+        assert(fwctl_query_sched_log_quiet(TEST_FD, log, &rpc_errno) != 0 && rpc_errno == EIO);
+        tests++;
+        reset(); mock.fault = BAD_COUNTER_COUNT; rpc_errno = 99;
+        assert(fwctl_query_sched_log_quiet(TEST_FD, log, &rpc_errno) != 0 && rpc_errno == 0);
+        tests++;
+        reset(); mock.alloc_fail = 1; rpc_errno = 99;
+        assert(fwctl_query_sched_log_quiet(TEST_FD, log, &rpc_errno) != 0 && rpc_errno == 0);
+        tests++;
         for (i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
                 reset(); output = run(invalid[i], EXIT_FAILURE, 0, 0);
                 assert(!output[0]); free(output);
@@ -343,7 +373,7 @@ int main(void)
         assert(mock.sleeps == 0);
         assert(occurrences(output, "GPU 0000:9B:00.0\n") == 10);
         assert(occurrences(output, "1789715597391072456") == 10);
-        assert(strstr(output, "SW Runlist Id") && strstr(output, "Weight(0x)"));
+        assert(strstr(output, "SW Runlist") && strstr(output, "Weight"));
         assert(strstr(output, "0c000000") && strstr(output, "04000000") && strstr(output, "-42"));
         assert(strstr(output, "Avg Factor         33") && strstr(output, "Time Slice(ns)     2083333"));
         free(output);
@@ -353,19 +383,77 @@ int main(void)
         free(output);
         reset(); mock.entries = 0;
         output = run(LOG " --once", EXIT_SUCCESS, 10, 10);
-        assert(occurrences(output, "Timestamp(ns)") == 10 && !strstr(output, "1789715597391072456"));
+        assert(occurrences(output, "Stamp(ns)") == 10 && !strstr(output, "1789715597391072456"));
         free(output);
         reset(); mock.active = 0;
         output = run(LOG " --once", EXIT_SUCCESS, 10, 10);
         assert(occurrences(output, "has no active VM runlist") == 10);
         assert(!strstr(output, "Avg Factor") && !strstr(output, "1789715597391072456"));
         free(output);
+        reset(); mock.policy = GMCAPI_PVMRL_SCHED_POLICY_BEST_EFFORT;
+        output = run(LOG " --once", EXIT_SUCCESS, 10, 10);
+        assert(occurrences(output, "policy Best Effort") == 10);
+        assert(occurrences(output, "Scheduler logging is not supported for this policy.") == 10);
+        free(output);
+        /* UNKNOWN and OTHER must fetch every batch, including inactive and
+         * empty buffers. Only active UNKNOWN displays the returned rows.
+         */
         for (i = 0; i < 2; i++) {
-                reset(); mock.policy = i ? 0 : 2;
-                output = run(LOG " --once", EXIT_SUCCESS, 10, 0);
-                assert(strstr(output, i ? "policy Unknown" : "policy Best Effort"));
-                assert(!strstr(output, "Avg Factor")); free(output);
+                unsigned int active, n;
+                for (active = 0; active < 2; active++) {
+                        for (n = 0; n < sizeof(counts) / sizeof(counts[0]); n++) {
+                                reset(); mock.policy = i ? GMCAPI_PVMRL_SCHED_POLICY_OTHER :
+                                                           GMCAPI_PVMRL_SCHED_POLICY_UNKNOWN;
+                                mock.active = active; mock.entries = counts[n];
+                                output = run(LOG " --once", EXIT_SUCCESS, 10, 10);
+                                assert(!strstr(output, "Scheduler logging is not supported"));
+                                if (i) {
+                                        assert(occurrences(output, "Scheduler Policy   Other [not supported]") == 10);
+                                        assert(!strstr(output, "Avg Factor") && !strstr(output, "Stamp(ns)"));
+                                        assert(!strstr(output, "has no active VM runlist"));
+                                } else {
+                                        assert(occurrences(output, "Scheduler Policy   Unknown") == 10);
+                                        if (active) {
+                                                assert(occurrences(output, "Stamp(ns)") == 10);
+                                                assert(occurrences(output, "1789715597391072456") == (counts[n] ? 10 : 0));
+                                        } else {
+                                                assert(occurrences(output, "has no active VM runlist") == 10);
+                                                assert(!strstr(output, "Avg Factor") && !strstr(output, "Stamp(ns)"));
+                                        }
+                                }
+                                if (i || !active)
+                                        assert(!strstr(output, "1789715597391072456"));
+                                free(output);
+                        }
+                }
         }
+        /* Display policy comes only from LOG, even when STATE disagrees. */
+        for (i = 0; i < 2; i++) {
+                reset(); mock.override_log_policy = 1;
+                mock.policy = i ? GMCAPI_PVMRL_SCHED_POLICY_UNKNOWN : GMCAPI_PVMRL_SCHED_POLICY_OTHER;
+                mock.log_policy = i ? GMCAPI_PVMRL_SCHED_POLICY_OTHER : GMCAPI_PVMRL_SCHED_POLICY_UNKNOWN;
+                output = run(LOG " --once", EXIT_SUCCESS, 10, 10);
+                if (i) {
+                        assert(occurrences(output, "Scheduler Policy   Other [not supported]") == 10);
+                        assert(!strstr(output, "Stamp(ns)") && !strstr(output, "1789715597391072456"));
+                } else {
+                        assert(occurrences(output, "Scheduler Policy   Unknown") == 10);
+                        assert(occurrences(output, "Stamp(ns)") == 10);
+                        assert(occurrences(output, "1789715597391072456") == 10);
+                        assert(!strstr(output, "[not supported]"));
+                }
+                free(output);
+        }
+        /* Log read failures remain errors even when rows would be suppressed. */
+        for (i = 0; i < 2; i++) {
+                reset(); mock.policy = i ? GMCAPI_PVMRL_SCHED_POLICY_OTHER : GMCAPI_PVMRL_SCHED_POLICY_UNKNOWN;
+                mock.fault = RPC_FAIL;
+                output = run(LOG " --once", EXIT_FAILURE, 1, 1);
+                assert(!output[0]); free(output);
+        }
+        reset(); mock.policy = 5;
+        output = run(LOG " --once", EXIT_FAILURE, 0, 1);
+        assert(!output[0]); free(output);
         reset(); output = run(LOG, EXIT_SUCCESS, 10, 10);
         assert(mock.sleeps == 1); free(output);
         reset(); mock.interval = 10; mock.stop_signal = SIGTERM; mock.stop_after_sleeps = 2;
@@ -377,17 +465,23 @@ int main(void)
         reset(); mock.sleep_error = 1;
         free(run(LOG, EXIT_FAILURE, 10, 10));
         reset(); mock.best_effort_after = 2;
-        output = run(LOG " --once", EXIT_SUCCESS, 10, 2);
+        output = run(LOG " --once", EXIT_SUCCESS, 10, 10);
         assert(occurrences(output, "policy Best Effort") == 8); free(output);
         reset(); mock.state_fail = 1;
-        output = run(LOG " --once", EXIT_FAILURE, 1, 0);
+        output = run(LOG " --once", EXIT_FAILURE, 1, 1);
         assert(!output[0]); free(output);
         reset(); mock.fault = BAD_COUNTER_COUNT;
-        output = run(LOG " --once", EXIT_FAILURE, 1, 1);
+        output = run(LOG " --once", EXIT_FAILURE, 0, 1);
         assert(!output[0]); free(output);
         reset(); mock.log_fail_after = 2;
         output = run(LOG " --once", EXIT_FAILURE, 2, 2);
         assert(occurrences(output, "1789715597391072456") == 1); free(output);
+        reset(); mock.policy = GMCAPI_PVMRL_SCHED_POLICY_BEST_EFFORT; mock.state_fail = 1;
+        output = run(LOG " --once", EXIT_FAILURE, 1, 1);
+        assert(!output[0]); free(output);
+        reset(); mock.policy = GMCAPI_PVMRL_SCHED_POLICY_BEST_EFFORT; mock.rpc_error = EACCES;
+        output = run(LOG " --once", EXIT_FAILURE, 0, 1);
+        assert(!output[0]); free(output);
         for (i = 0; i < 3; i++) {
                 reset();
                 if (i == 0) mock.vendor_fail = 1;

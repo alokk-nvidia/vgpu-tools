@@ -165,8 +165,10 @@ int cmd_list_supported(const char *prog, int argc, char **argv);
 int cmd_list_creatable(const char *prog, int argc, char **argv);
 int cmd_query_vf(const char *prog, int argc, char **argv);
 int cmd_query_props(const char *prog, int argc, char **argv);
-int cmd_set_params(const char *prog, int argc, char **argv);
-int cmd_get_params(const char *prog, int argc, char **argv);
+int cmd_pvmrl_set_sched_state(const char *prog, int argc, char **argv);
+int cmd_pvmrl_get_sched_state(const char *prog, int argc, char **argv);
+int cmd_pvmrl_get_sched_caps(const char *prog, int argc, char **argv);
+int cmd_pvmrl_get_sched_log(const char *prog, int argc, char **argv);
 int cmd_query_vgpu_mode(const char *prog, int argc, char **argv);
 int cmd_set_vgpu_mode(const char *prog, int argc, char **argv);
 

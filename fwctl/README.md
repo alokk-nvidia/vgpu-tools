@@ -59,7 +59,7 @@ ioctl(fd, FWCTL_RPC, &rpc);
 ```
 
 Heap-allocated RPC buffers use `posix_memalign` for 16-byte alignment.
-The parameter commands also use `_Alignas(16)` for stack response buffers.
+The PVMRL commands also use `_Alignas(16)` for stack response buffers.
 Request headers and padding are zero-initialised. The buffers are laid out as
 
 ```
@@ -326,262 +326,151 @@ invalid registers (typically faults).
 
 ---
 
-### 9. `FWCTL_CMD_NOVA_CORE_GMCAPI_SET_PARAMS` — command `0x00050001`
+### 9–12. PF PVMRL scheduler commands
 
-**Subcommand:** `vgpu-mgmt set-params`
+| CLI command | GMCAPI command | ID |
+|---|---|---|
+| `pvmrl-set-sched-state` | `PVMRL_SET_SCHED_STATE` | `0x00050001` |
+| `pvmrl-get-sched-state` | `PVMRL_GET_SCHED_STATE` | `0x00050002` |
+| `pvmrl-get-sched-caps` | `PVMRL_GET_SCHED_CAPS` | `0x00050003` |
+| `pvmrl-get-sched-log` | `PVMRL_GET_SCHED_LOG` | `0x00050004` |
 
-`SET_PARAMS` uses a common envelope followed by an NVKV payload. The `-b`
-BDF selects the matching nova-core FWCTL device and is sent unchanged as
-`dbdf`. It must be the actual nonzero PF or VF DBDF; GSP derives the
-target scope and validates ownership against the selected PF. Scheduler
-parameters currently require a PF BDF.
+These commands operate on a physical GPU in vGPU-host mode. The required
+`-b` / `--bdf` selects that PF's Nova FWCTL endpoint in userspace; a VF BDF
+is rejected. GSP obtains the PF from its request context. Every request is
+exactly the standard eight-byte `fwctl_rpc_nova_core` header followed by
+raw NVKV words. There is no BDF, target type, parameter ID or additional
+scheduler header in the payload. The old `set-params` and `get-params`
+commands and their `-P` selector have been removed.
 
-Parameter IDs are shared by GET and SET within each target namespace.
-`gmcapi_pgpu_params_param_id` defines `SCHED_CAPS = 1`, `SCHED_STATE = 2`
-and `SCHED_LOG = 3`; `gmcapi_vgpu_params_param_id` currently contains only
-`INVALID = 0`. Separate GET and SET descriptor tables determine which
-operations a parameter supports. SCHED_STATE supports both; SCHED_CAPS and
-SCHED_LOG currently support GET only.
+All operations use engine GR0 (`ENGINE_ID = 1`) with an index-zero scalar
+U32 NVKV key. Engine selection is not a CLI option. GET requests contain
+only that word: eight payload bytes, sixteen bytes including the FWCTL
+header. SET requires ENGINE_ID and SCHED_POLICY and can add two ARR keys.
+Keys and reply layouts are defined in `include/gmcapi_pvmrl.h`.
 
-SET SCHED_STATE now uses parameter ID **2**, matching GET SCHED_STATE.
-Use matching FWCTL and GSP firmware; older GSP firmware expects SET ID 1.
-
-The first registered parameter is `sched-state`:
-
-```sh
-vgpu-mgmt set-params -b 0000:9b:00.0 -P sched-state \
-    --policy 2 \
-    -asf 480 -aavg 8
-```
-
-This follows production NVML's non-MIG `cDeviceSetVgpuObjschedState_v2`
-contract. The tool translates the user policy before sending it; the user
-and RM policy enumerations are not interchangeable.
-
-| Input | Meaning and validation | Wire value |
-|-------|------------------------|------------|
-| `-b`, `--bdf` | Required NVIDIA PF BDF for scheduler parameters; selects the FWCTL endpoint | Actual packed PF `dbdf` |
-| `-P`, `--param sched-state` | Required parameter descriptor | `GMCAPI_PGPU_PARAMS_PARAM_ID_SCHED_STATE = 2` |
-| `-p 1` | Best Effort; rejects either ARR option, including explicit zero | RM policy `2` |
-| `-p 2` | Equal Share; accepts optional ARR inputs | RM policy `3` |
-| `-p 3` | Fixed Share; accepts optional ARR inputs | RM policy `4` |
-| `-asf`, `--arr-frequency` | Optional U32 frequency in Hz; nonzero must be within GPU-reported limits (currently 63..960) | `NVGMC_PARAMS_SCHED_STATE_FREQUENCY_FOR_ARR` |
-| `-aavg`, `--arr-avg-factor` | Optional U32 averaging factor; nonzero must be within GPU-reported limits (currently 1..60) | `NVGMC_PARAMS_SCHED_STATE_AVG_FACTOR_FOR_ARR` |
-
-The scheduler engine is always `NV2080_ENGINE_TYPE_GRAPHICS` (`GR0`, value
-`1`); there is no engine, GI, timeslice, or ARR enable/disable CLI option.
-`-p` / `--policy` is required; omitting it does not select a default policy.
-Negative, overflowing, malformed and duplicate inputs are rejected.
-An omitted ARR key is not encoded. An explicit zero is encoded and selects
-the same firmware defaults: default frequency/timeslices and averaging
-factor 33, rather than retaining the previous setting.
-
-After validating CLI syntax and the required policy, the tool sends read-only `GET_PARAMS`
-(`0x00050002`) for pGPU `SCHED_STATE` (`paramId = 2`) and GR0. If
-`NVGMC_PARAMS_SCHED_STATE_ACTIVE_VGPU_COUNT` is nonzero, it fails with a
-message identifying the active count and does not send SET. For example:
-
-```text
-error: vGPU scheduler state cannot be configured while vGPU instance is active on this GPU [vGPU count = 1]; stop all vGPU instances and retry
-```
-
-With zero active vGPUs, it checks that any ARR options require Equal Share
-(`-p 2`) or Fixed Share (`-p 3`), including when those options are zero. Thus
-an active-vGPU error takes precedence over the Best Effort/ARR error.
-It then queries pGPU `SCHED_CAPS` (`paramId = 1`) and
-validates the returned schema, policy support, ARR support, and limits,
-matching NVML's capability validation. Only then does it submit `SET_PARAMS`
-(`0x00050001`) with the common 16-byte parameter envelope and two to four
-NVKV words. A failed or malformed preflight response also prevents SET.
-Permission checks for active vGPUs, channels and scheduler state remain
-authoritative in GSP-RM, including when a vGPU starts after the preflight.
-
-Both command IDs must be allowed under `FWCTL_RPC_CONFIGURATION` by the
-running Nova driver, and the GSP firmware must support the current common
-GET/SET_PARAMS ABI. Rebuild and load the updated Nova driver before using
-this command; changing only the userspace binary will otherwise fail with
-`EPERM`. Firmware rejection is currently surfaced by Nova as `EIO`; the
-FWCTL response header does not contain a separate RM status field.
-
-SET returns **status only**, not scheduler settings or an NVKV output
-payload. For the example above, successful completion prints:
-
-```text
-SET_PARAMS sched-state: OK
-```
-
-With default ARR values:
+#### Set scheduler state
 
 ```sh
-vgpu-mgmt set-params -b 0000:9b:00.0 -P sched-state -p 3
+./vgpu-mgmt pvmrl-set-sched-state -b 0000:9b:00.0 -p 1
+./vgpu-mgmt pvmrl-set-sched-state -b 0000:9b:00.0 -p 2 -asf 480 -aavg 33
+./vgpu-mgmt pvmrl-set-sched-state -b 0000:9b:00.0 -p 3
 ```
 
-That request contains two NVKV words (engine and policy). Read back
-effective settings separately; the success message is not a readback.
-The descriptor table in `nv_set_params.c` remains the extension point for
-future pGPU parameter encoders and optional preflight checks. No vGPU SET
-parameter is registered.
+| Option | Meaning |
+|---|---|
+| `-b`, `--bdf` | Required PF BDF selecting the FWCTL device |
+| `-p`, `--policy` | Required: 1 = Best Effort, 2 = Equal Share, 3 = Fixed Share |
+| `-asf`, `--arr-frequency` | Optional ARR frequency in Hz; zero/omitted uses defaults |
+| `-aavg`, `--arr-avg-factor` | Optional averaging factor; zero/omitted uses defaults |
+| `-h`, `--help` | Show command help |
 
-### 10. `FWCTL_CMD_NOVA_CORE_GMCAPI_GET_PARAMS` — command `0x00050002`
+CLI policy values 1/2/3 are the GMC-defined Best Effort, Equal Share and
+Fixed Share values and are encoded directly in the NVKV request. UNKNOWN (0)
+and OTHER (4) are output-only and cannot be selected by SET. UNKNOWN reports
+an unrecognized/unavailable policy; OTHER reports a known internal policy
+outside the three configurable vGPU policies. FWCTL uses only the shared GMC
+policy, ARR mode and engine definitions; GSP translates them to its internal
+scheduler values.
+Use matching FWCTL and GSP firmware builds with these policy assignments.
+GR0 is encoded as `NVGMC_ENGINE_ID_DEF(GR, 0)` from
+`include/gmcapi_engine_types.h`.
 
-**Subcommand:** `vgpu-mgmt get-params`
+ARR options are accepted only with Equal Share or Fixed Share,
+including when their explicit value is zero. Nonzero values are checked
+against the GPU's SCHED_CAPS limits (currently 63–960 Hz and average 1–60).
+
+After syntax and policy validation, the tool queries PVMRL_GET_SCHED_STATE.
+An active vGPU blocks the update before ARR compatibility validation. If
+there are no active vGPUs, PVMRL_GET_SCHED_CAPS validates the requested
+policy and ARR limits before PVMRL_SET_SCHED_STATE is submitted. GSP also
+checks state-change permission, including races with vGPU activation.
+
+Successful output is `PVMRL_SET_SCHED_STATE: OK`. The SET reply has no
+payload; query state to inspect effective settings. Failures return a
+nonzero exit status and a diagnostic.
+
+#### Get scheduler state
 
 ```sh
-vgpu-mgmt get-params -b 0000:9b:00.0 -P sched-caps
-vgpu-mgmt get-params -b 0000:9b:00.0 -P sched-state
-vgpu-mgmt get-params -b 0000:9b:00.0 -P sched-log
+./vgpu-mgmt pvmrl-get-sched-state -b 0000:9b:00.0
 ```
 
-Parameter names are exact: use `sched-log` (singular). `sched-logs` is
-unsupported and is rejected by the CLI before any RPC is sent.
-
-Both `-b` / `--bdf` and `-P` / `--param` are required. The BDF must identify
-an NVIDIA PF and selects one pGPU. Like production NVML's pGPU scheduler
-queries, the engine is always `NV2080_ENGINE_TYPE_GRAPHICS` (GR0, value 1).
-There are no policy, ARR, engine or GI input options for these queries.
-
-GET and SET infer the target from `-b`; `-t` and `--target` are not
-accepted. Descriptors still declare their supported PF/VF scope, so scheduler
-parameters reject a VF before sending any RPC. There are no registered vGPU
-parameter handlers yet. Future vGPU parameters need their own descriptor,
-handler and VF BDF validation; the existing FWCTL device lookup resolves a
-VF's `physfn` to select its owning PF endpoint.
-
-GET, SET and SET's preflight queries pass the same actual nonzero DBDF
-through `struct fwctl_params_target` to the shared transport. The 16-byte
-wire envelope has only `dbdf` and `paramId` as named header fields.
-`paramId` is at byte 8; the aligned NVKV word array starts at byte 16, with
-compiler padding between them. This parameter envelope has no reserved field
-or explicit target type; the separate 8-byte FWCTL header retains its zero
-`reserved` field. Zero or noncanonical DBDFs are rejected. Use matching
-updated FWCTL and GSP firmware: older firmware
-expects an explicit `targetType` and zero for pGPU requests. Builds with the
-previous explicit reserved field also use a different `paramId` offset and
-must be updated together.
-
-CAPS and STATE each send one GET_PARAMS RPC. Every scheduler query consists of
-the 8-byte FWCTL header, the 16-byte common parameter envelope, and one
-NVKV word with key `NVGMC_PARAMS_SCHED_STATE_ENGINE_ID`, index zero, and
-value `NV2080_ENGINE_TYPE_GRAPHICS` (`1`).
-The envelope uses the actual PF `dbdf`. Parameter IDs are:
-
-| CLI parameter | shared pGPU parameter ID | Response payload |
-|---------------|-----------------------|------------------|
-| `sched-caps` | `GMCAPI_PGPU_PARAMS_PARAM_ID_SCHED_CAPS = 1` | Ten NVKV words / 80 bytes |
-| `sched-state` | `GMCAPI_PGPU_PARAMS_PARAM_ID_SCHED_STATE = 2` | Five NVKV words / 40 bytes |
-| `sched-log` | `GMCAPI_PGPU_PARAMS_PARAM_ID_SCHED_LOG = 3` | Six metadata words + 17 words per entry; 48..13,648 bytes |
-
-Here a word is one `NvU64` (8 bytes), including NVKV instruction words.
-For SCHED_LOG the maximum is `6 + 100 * 17 = 1,706` words. Its six metadata
-values each use one IMM32 word; each entry uses five words for four U64
-fields, three words for four packed U32 fields, and nine words for the eight
-U64 counters and their array header. These sizes describe the encoded stream,
-not the decoded C structures.
-
-The FWCTL response adds its 8-byte header to those payload sizes. Responses
-are validated in full before any result is printed: missing, duplicate,
-unknown, incorrectly indexed, mistyped or truncated fields cause failure.
-GET and SET share the transport and scheduler decoders in `nv_params.c`.
-The SET command reuses both queries for its active-vGPU and CAPS validation.
-
-`sched-caps` follows `nvmlDeviceGetVgpuSchedulerCapabilities()` and the
-`nvidia-smi vgpu -sc` field set. It prints all three supported-policy slots,
-ARR support, maximum/minimum timeslices in **nanoseconds**, scheduling
-frequency limits in **Hz**, and ARR averaging-factor limits. Firmware RM
-policies are displayed as Unknown, Best Effort, Equal Share or Fixed Share;
-raw RM policy numbers are not presented as CLI policy numbers.
-
-`sched-state` follows `nvmlDeviceGetVgpuSchedulerState_v2()` and the
-`nvidia-smi vgpu -ss` display rules. For example, an active Fixed Share
-configuration could print:
+The five-word / 40-byte reply reports the scheduler policy, ARR mode,
+ARR average, target timeslice and active-vGPU count. Display follows
+`nvidia-smi vgpu -ss`: active count and policy are always printed; average
+and timeslice are printed for an active Equal Share or Fixed Share runlist.
+No scheduling-frequency field is returned by this command.
 
 ```text
 GPU 0000:9B:00.0
-    Active vGPUs                    : 2
-    Scheduler Policy                : Fixed Share
+    Active vGPUs                    : 1
+    Scheduler Policy                : Equal Share
     Average Factor                  : 33
-    Time Slice(ns)                  : 2000000
+    Time Slice(ns)                  : 2083333
 ```
 
-The active count comes from `NVGMC_PARAMS_SCHED_STATE_ACTIVE_VGPU_COUNT`
-in the same response. With zero active vGPUs, or policy Best Effort/Unknown,
-only the GPU, active count and policy are printed; runtime timeslice and
-average fields are omitted, matching production display behavior. The
-response's ARR-enabled SDK enum is validated, but is not an additional v2
-display field. Current frequency is not returned by GET_STATE and is not
-inferred from the runtime timeslice. The heading uses the selected PF BDF
-rather than an NVML device index.
-
-`sched-log` follows the weighted-scheduler `nvidia-smi vgpu -sl` display and
-polling behavior. It consumes ten batches of up to 100 unread records per
-cycle (up to 1,000 rows), then waits one second and repeats until Ctrl-C or
-SIGTERM. Change the delay with `-l` / `--loop` (1..10 seconds). Use `--once`
-for one ten-read cycle without waiting:
+#### Get scheduler capabilities
 
 ```sh
-vgpu-mgmt get-params -b 0000:9b:00.0 -P sched-log --once
-vgpu-mgmt get-params -b 0000:9b:00.0 -P sched-log -l 2
+./vgpu-mgmt pvmrl-get-sched-caps -b 0000:9b:00.0
 ```
 
-These polling options apply only to `sched-log`; CAPS and STATE remain
-single queries and reject `--once` or `--loop`. A cycle performs ten
-SCHED_STATE preflight queries and, when the policy supports logging, ten
-SCHED_LOG reads. `--once` is one complete cycle, not one RPC. Best Effort or
-Unknown skips the log reads and prints the policy message for each batch.
-The engine stays fixed at GR0. Each batch prints the GPU
-BDF, engine ID, scheduler policy, averaging factor and timeslice, followed
-by the same entry fields as weighted `-sl`:
+The seven-word / 56-byte reply supplies a capability bitmask for supported
+policies and ARR support, plus numeric limits. The bitmask uses bit 0 for
+ARR, bit 1 for Best Effort, bit 2 for Equal Share, and bit 3 for Fixed Share.
+Numeric limits cover minimum/maximum timeslice, scheduling frequency, and
+ARR averaging factor. Use matching FWCTL and GSP builds for this CAPS layout.
+Unknown capability flag bits are ignored. The tool prints these capabilities
+like `nvidia-smi vgpu -sc`.
+CAPS and STATE print once and exit; they do not accept polling options.
 
-| Entry column | Value |
-|--------------|-------|
-| GPU | Selected PF BDF in uppercase |
-| SW Runlist Id | Scheduler VM-set/runlist identifier |
-| Weight(0x) | Raw hexadecimal scheduler weight |
-| Timestamp(ns) | Firmware timestamp |
-| Cumulative Run Time(ns) | Signed cumulative runtime, preserving the SDK NvS64 value |
-| Prev Timeslice Runtime(ns) | Runtime of the previous timeslice |
-| Target Time Slice(ns) | Target timeslice for that entry |
-| Cumulative Preempt Time(ns) | Accumulated preemption debt |
+#### Get scheduler log
 
-The decoder also preserves cumulative idle time and all eight U64 counters
-from the wire; those are not normal `-sl` display columns. Entries retain
-their firmware order and nanosecond units; rows are not synthesized.
+```sh
+./vgpu-mgmt pvmrl-get-sched-log -b 0000:9b:00.0
+./vgpu-mgmt pvmrl-get-sched-log -b 0000:9b:00.0 --once
+./vgpu-mgmt pvmrl-get-sched-log -b 0000:9b:00.0 -l 2
+```
 
-Before each batch, the tool queries SCHED_STATE for policy and active-vGPU
-count, since SCHED_LOG's COUNT is the number of records returned. Best
-Effort/Unknown prints the current policy and explains that logging is not
-supported, without issuing a failing log read. For logging-capable policies
-with zero active vGPUs, the log is still read and consumed. The tool prints
-the engine, policy, and `GPU <BDF> has no active VM runlist.` without runtime
-fields or rows.
-An active GPU with an empty buffer prints metadata and column headings with
-no rows. State and log reads are separate snapshots; firmware/transport
-errors, including a concurrent policy change that rejects a read, stop the
-command with failure. Completed earlier batches may already be printed.
+The log display follows `nvidia-smi vgpu -sl`. Each polling cycle makes ten
+consuming reads of at most 100 records, for up to 1,000 entries per cycle.
+It polls every second until interrupted; `-l` / `--loop` accepts 1–10 seconds,
+and `--once` exits after one cycle. Log reads share the circular buffer with
+other consumers, including production RM/NVML, whose per-call limit remains
+200 entries. A read removes only the records it returns.
 
-The full reply capacity is reserved even for empty reads: 13,648 NVKV bytes
-plus the 8-byte FWCTL header, or 13,656 bytes total. Counts over 100, missing
-or duplicate fields, entry-index gaps, entries beyond COUNT, wrong engine,
-invalid policy/ARR enums and malformed counter arrays are rejected before
-printing the batch. Log reads consume the same circular buffer as RM/NVML;
-another consumer such as `nvidia-smi -sl` can drain entries concurrently.
+Each attempt sends GET_SCHED_LOG first. After a successful read, GET_SCHED_STATE
+supplies the active-vGPU count; the displayed scheduler policy comes exclusively
+from the LOG response. A different policy in STATE does not override it.
+UNKNOWN displays returned entries only when the active-vGPU count is nonzero.
+OTHER prints `Scheduler Policy   Other [not supported]` without ARR fields or
+entry rows, regardless of the active-vGPU count.
 
-This reply fits Nova's existing 16 KiB response budget, so no Nova driver
-response-limit change is required. Use the updated GSP firmware with its
-100-entry GMCAPI limit and the matching userspace header/decoder. The GSP
-applies this limit before decrementing the unread-record count; remaining
-records are available to later calls rather than discarded after a read.
-Production RM/NVML retains 200 entries per read and five reads per cycle;
-the GMCAPI path uses ten smaller reads for the same 1,000-entry cycle.
+If GET_SCHED_LOG fails with `EIO` or `EOPNOTSUPP`, the tool queries
+STATE as a fallback. A confirmed Best Effort policy prints the unsupported-log
+notice. Other ioctl failures, allocation failures and malformed replies remain
+errors. Records already consumed by a successful LOG read are not restored if
+the subsequent STATE query fails.
 
-The running Nova driver must allow GET_PARAMS under the configuration
-scope, and GSP-RM must implement this ABI and be in vGPU-host mode.
-An ioctl or firmware error returns a nonzero exit status; Nova currently
-maps a nonzero GSP status to `EIO`, so a detailed RM status is not available
-in the FWCTL reply. CAPS and STATE print the requested data and exit zero;
-they do not consume scheduler logs. SCHED_LOG consumes unread entries and
-polls until stopped, or exits after one cycle with `--once`. None of these
-GET commands changes scheduler settings.
+For Equal Share, Fixed Share and UNKNOWN, an inactive GPU still consumes
+retained history and prints `GPU <BDF> has no active VM runlist.` without rows.
+An empty log is successful with count zero. Displayed entries include software
+runlist ID, weight, timestamp, cumulative runtime, previous-timeslice runtime,
+target timeslice and cumulative preemption time; times are nanoseconds.
+
+Each reply contains six metadata NVKV words plus seventeen words per entry,
+including eight U64 diagnostic counters. The tool reserves 13,648 payload
+bytes (13,656 with the FWCTL header) for the maximum 100-entry response,
+within Nova's existing 16 KiB limit, and decodes only the actual returned
+length. An empty reply contains 48 payload bytes. Malformed, duplicate,
+missing, wrongly typed, truncated or mismatched responses fail decoding.
+
+The running Nova driver must permit all four command IDs with the
+configuration scope, and GSP firmware must implement this PVMRL ABI. These
+IDs reuse the former parameter-command range with a different payload
+format; update firmware and userspace together. Nova currently maps a
+nonzero GSP status to `EIO`, so FWCTL cannot display the exact RM status.
 
 ---
 
@@ -594,8 +483,8 @@ make                                    # builds the single vgpu-mgmt binary
 ./vgpu-mgmt list-supported -b 0000:9b:00.0
 ./vgpu-mgmt query-props -b 0000:9b:00.0 -t 1
 ./vgpu-mgmt assign -h                   # subcommand-specific help
-./vgpu-mgmt set-params -h                # pGPU SET_PARAMS help
-./vgpu-mgmt get-params -h                # pGPU GET_PARAMS help
+./vgpu-mgmt pvmrl-set-sched-state -h
+./vgpu-mgmt pvmrl-get-sched-caps -h
 ```
 
 `make clean` removes the `vgpu-mgmt` and test binaries. The Makefile is a one-shot
@@ -607,13 +496,12 @@ so no intermediate `.o` or `.d` files are produced.
 | Area                  | Files |
 |-----------------------|-------|
 | Transport / wire      | `fwctl.h` (Linux UAPI, ioctls), `nvrm.h` (`fwctl_rpc_nova_core` header, opcodes) |
-| GMCAPI types          | `nv_vgpu.h` (vGPU params/NVKV keys) and `gmcapi_params.h` (common GET/SET envelope, target-specific parameter IDs, scheduler NVKV keys) |
+| GMCAPI types          | `nv_vgpu.h` (vGPU params/NVKV keys), `gmcapi_pvmrl.h` (PF PVMRL scheduler NVKV keys and schemas), and `gmcapi_engine_types.h` (stable GMC engine IDs); headers are under `include/` |
 | vGPU metadata        | `vgpumeta.c`, `include/vgpumeta.h` (VGPUMETA 1.0 reader used by `add-type`) |
 | NVKV (libraries fork) | `nvkv.h`, `nvkv.c`, `nvkv_stub_defs.h` (userspace stubs for kernel `portMem*`/`REF_*`/`NV_*` machinery) |
 | Dispatcher            | `vgpu-mgmt.c` (top-level `main`, subcommand table) |
 | Shared helpers        | `fwctl_common.{c,h}` — device discovery (`open_nova_core_fwctl_for_dbdf`), BDF parsing (`parse_dbdf`), PF/VF + vendor gates (`check_*_dbdf`), GSP preflights (`vgpu_query_assigned_type`, `vgpu_type_is_supported`, `vgpu_type_is_creatable`), `QUERY_VGPU_TYPES_MAX`, and the `cmd_*` declarations |
-| GET/SET parameter helpers | `nv_params.c`, `fwctl_params.h` — shared parameter RPC submission, scheduler CAPS/STATE/LOG decoding and policy names |
-| Parameter subcommands | `nv_set_params.c`, `nv_get_params.c` — SET validation/encoding and GET display/polling |
-| Parameter tests | `tests/test_set_params.c`, `tests/test_get_params.c`, `tests/test_sched_log.c`, `tests/test_params_transport.c`, `tests/test_params_probe.c`, `tests/test_params_inputs.py` and `tests/params_rpc_probe.c` |
+| PVMRL helpers | `nv_pvmrl.c`, `include/fwctl_pvmrl.h` — raw NVKV RPC submission, scheduler CAPS/STATE/LOG decoding and policy names |
+| PVMRL subcommands | `nv_pvmrl_set_sched_state.c`, `nv_pvmrl_get.c` — SET validation/encoding and GET display/polling |
 | Subcommand sources    | one `nv_*.c` per opcode, each exporting a `cmd_*` entry point |
 | FSP PRC subcommands   | `nv_query_vgpu_mode.c`, `nv_set_vgpu_mode.c`, `prc_knob.{c,h}` — direct BAR0 mailbox path, not an RPC |

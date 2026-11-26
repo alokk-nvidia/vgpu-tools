@@ -26,8 +26,10 @@ static const struct subcommand subcommands[] = {
 	{ "list-creatable", "list creatable vGPU type IDs",                   cmd_list_creatable },
 	{ "query-vf",       "query the vGPU type assigned to a VF",           cmd_query_vf       },
 	{ "query-props",    "query a vGPU type's properties",                 cmd_query_props    },
-	{ "set-params",     "set an NVKV parameter on a pGPU/vGPU",           cmd_set_params     },
-	{ "get-params",     "get an NVKV parameter from a pGPU/vGPU",         cmd_get_params     },
+	{ "pvmrl-set-sched-state", "set the PF vGPU scheduler policy and ARR settings", cmd_pvmrl_set_sched_state },
+	{ "pvmrl-get-sched-state", "query the PF vGPU scheduler state", cmd_pvmrl_get_sched_state },
+	{ "pvmrl-get-sched-caps",  "query the PF vGPU scheduler capabilities", cmd_pvmrl_get_sched_caps },
+	{ "pvmrl-get-sched-log",   "read the PF vGPU scheduler log", cmd_pvmrl_get_sched_log },
 	{ "query-vgpu-mode","query vGPU mode via FSP PRC knob (direct BAR0)", cmd_query_vgpu_mode},
 	{ "set-vgpu-mode",  "set vGPU mode via FSP PRC knob (direct BAR0)",   cmd_set_vgpu_mode  },
 };
@@ -43,7 +45,7 @@ static void usage(const char *prog)
 		prog);
 
 	for (i = 0; i < sizeof(subcommands) / sizeof(subcommands[0]); i++)
-		fprintf(stderr, "  %-16s %s\n",
+		fprintf(stderr, "  %-23s %s\n",
 			subcommands[i].name, subcommands[i].summary);
 
 	fprintf(stderr,

@@ -21,7 +21,7 @@ device.
 
 | directory | contents |
 |---|---|
-| [`fwctl/`](fwctl/README.md) | source for the `vgpu-mgmt` CLI — one translation unit per GMCAPI opcode, plus the FSP PRC-knob path for `query-vgpu-mode` / `set-vgpu-mode`. Includes the kernel UAPI headers, the NVKV decoder fork, and the shared transport/discovery helpers. |
+| [`fwctl/`](fwctl/README.md) | source for the `vgpu-mgmt` CLI — vGPU management and PVMRL scheduler commands, plus the FSP PRC-knob path for `query-vgpu-mode` / `set-vgpu-mode`. Includes the kernel UAPI headers, the NVKV decoder fork, and the shared transport/discovery helpers. |
 | [`tests/`](tests/README.md) | end-to-end test scripts: `test_vgpu_mgmt.sh` (full vGPU-type lifecycle), `test_query_vgpu_mode.sh`, `test_set_vgpu_mode.sh`. |
 
 > **Note:** the `vgpu-mgmt` binary checked in under `tests/` is a copy
@@ -42,9 +42,9 @@ make
 # Top-level usage / subcommand list
 ./vgpu-mgmt
 
-# A couple of read-only probes (auto-detects /dev/fwctl/fwctlN)
-./vgpu-mgmt list-supported
-./vgpu-mgmt query-props -t <type_id>
+# A couple of read-only probes (selects the matching /dev/fwctl/fwctlN)
+./vgpu-mgmt list-supported -b <pf-bdf>
+./vgpu-mgmt query-props -b <pf-bdf> -t <type_id>
 ```
 
 ## Requirements
@@ -70,6 +70,15 @@ make
 | `assign` / `deassign` | bind / release a vGPU type on a VF |
 | `query-vf` | which type (if any) is bound to a VF |
 | `query-vgpu-mode` / `set-vgpu-mode` | read/write the FSP PRC knob (PF only; not an RPC) |
+| `pvmrl-set-sched-state` | set the PF scheduler policy and optional ARR settings |
+| `pvmrl-get-sched-state` | query PF scheduler state and active-vGPU count |
+| `pvmrl-get-sched-caps` | query PF scheduler policy support and numeric limits |
+| `pvmrl-get-sched-log` | retrieve PF scheduler logs, with polling or one cycle using `--once` |
+
+The PVMRL commands require `-b <pf-bdf>` and matching Nova driver/GSP firmware
+support. The BDF selects the FWCTL endpoint locally; it is not sent in the
+PVMRL payload. The former `set-params` and `get-params` commands are replaced
+by these dedicated commands.
 
 Wire-level details for every subcommand live in
 [`fwctl/README.md`](fwctl/README.md).

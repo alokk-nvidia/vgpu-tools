@@ -3,8 +3,8 @@
 #include <assert.h>
 #include <stdarg.h>
 
-#define main params_rpc_probe_main
-#include "params_rpc_probe.c"
+#define main pvmrl_rpc_probe_main
+#include "pvmrl_rpc_probe.c"
 #undef main
 
 #define TEST_FD 12345
@@ -111,7 +111,7 @@ int main(void)
                                 wanted_capacity = capacities[j];
                                 snprintf(capacity, sizeof(capacity), "%u", wanted_capacity);
                                 optind = 0;
-                                assert(params_rpc_probe_main(7, argv) == 0);
+                                assert(pvmrl_rpc_probe_main(7, argv) == 0);
                                 assert(ioctl_calls == before + 1);
                                 fflush(stdout);
                                 assert(fseek(capture, response_start, SEEK_SET) == 0);
@@ -133,7 +133,7 @@ int main(void)
                 unsigned int before = ioctl_calls;
                 allocation_count = 0;
                 optind = 0;
-                assert(params_rpc_probe_main(7, argv) == 2);
+                assert(pvmrl_rpc_probe_main(7, argv) == 2);
                 assert(ioctl_calls == before);
                 cases++;
         }

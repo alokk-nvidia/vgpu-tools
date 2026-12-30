@@ -37,7 +37,7 @@ top-level dispatcher lives in `vgpu-mgmt.c`.
 2. `open(path, O_RDWR)` then `ioctl(fd, FWCTL_INFO, &info)` (`fwctl_info` is
    filled with `info.size = sizeof(info)`).
 
-3. Require `info.out_device_type == FWCTL_DEVICE_TYPE_NOVA_CORE` (= 8)
+3. Require `info.out_device_type == FWCTL_DEVICE_TYPE_NOVA_CORE` (= 5)
    and match the device's PCI parent in sysfs to the PF selected by `-b`.
    Close nonmatching descriptors and continue.
 
